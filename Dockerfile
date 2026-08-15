@@ -61,6 +61,8 @@ FROM ${BASE_IMAGE} AS runtime
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
+# Re-declared: a global ARG is not in scope inside a stage.
+ARG BASE_IMAGE
 ARG ASTRO_UID=1000
 ARG ASTRO_GID=1000
 ARG PROTON_FLAVOUR=ge

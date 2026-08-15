@@ -96,10 +96,14 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: false
 
+      # Use the tag metadata-action produced. Reconstructing it from
+      # github.repository breaks as soon as the owner has capitals, which Docker
+      # rejects; metadata-action already lowercases it.
       - name: Smoke test the image
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
         run: |
-          image='${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}'
-          docker run --rm --entrypoint bash "$image" -c '
+          docker run --rm --entrypoint bash "$IMAGE" -c '
             set -e
             python3 --version
             test -x /opt/proton/proton
@@ -111,7 +115,7 @@ jobs:
       - name: Trivy scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
           format: sarif
           output: trivy-results.sarif
           severity: CRITICAL,HIGH
