@@ -21,6 +21,117 @@ First start downloads ~1.5 GB through SteamCMD and builds a Wine prefix, which
 takes several minutes. Then connect from the game's *Dedicated Servers* tab using
 `<public-ip>:8777`.
 
+## docker compose
+
+The [`docker-compose.yml`](docker-compose.yml) in this repository is ready to use
+and reads `.env`. If you would rather not clone anything, this is a complete,
+self-contained equivalent — the only value you must change is `ASTRO_OWNER_NAME`:
+
+```yaml
+name: astroneer
+
+services:
+  astroneer:
+    image: ghcr.io/m0n7y5/astroneer-dedicated-docker:latest
+    container_name: astroneer
+    restart: unless-stopped
+
+    # The world is written on autosave and on a clean shutdown. The 10s default
+    # is not enough: the container gets SIGKILLed mid-save and you lose progress.
+    stop_grace_period: 3m
+
+    environment:
+      # --- required ---
+      ASTRO_OWNER_NAME: "YourSteamName"   # exact Steam display name of the admin
+
+      # --- almost always set ---
+      ASTRO_SERVER_NAME: "My Astroneer Server"
+      ASTRO_SERVER_PASSWORD: "change-me"
+      ASTRO_PORT: "8777"
+      ASTRO_PUBLIC_IP: "auto"             # must end up as a routable WAN address
+
+      # --- host integration ---
+      PUID: "1000"                        # owns /data and /backups
+      PGID: "1000"
+      TZ: "UTC"
+
+    ports:
+      # UDP only, and the host port must equal ASTRO_PORT.
+      - "8777:8777/udp"
+
+    volumes:
+      - astroneer-data:/data              # game install, Wine prefix, config
+      - astroneer-backups:/backups        # save backups + the restore drop-box
+
+    # The entrypoint is root only long enough to align volume ownership and drop
+    # to PUID:PGID; the game never runs as root. These are the only capabilities
+    # that step-down needs.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+
+    tmpfs:
+      - /tmp:mode=1777,size=256m          # Wine needs a writable /tmp
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+volumes:
+  astroneer-data:
+  astroneer-backups:
+```
+
+To keep saves and backups on the host instead of in named volumes, swap the
+mounts and make the directories writable by `PUID:PGID` first:
+
+```yaml
+    volumes:
+      - ./data:/data
+      - ./backups:/backups
+```
+
+```bash
+mkdir -p data backups && sudo chown 1000:1000 data backups
+```
+
+Running fully rootless is supported too — see
+[`docs/SECURITY.md`](docs/SECURITY.md) for the `user:` variant, which needs no
+added capabilities at all.
+
+## Common settings
+
+The ones people actually change. Every variable, including the ~20 not listed
+here, is in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ASTRO_OWNER_NAME` | — | **Required.** Steam display name that becomes server admin. Matched exactly on join |
+| `ASTRO_SERVER_NAME` | `Astroneer Dedicated Server` | Name shown in the in-game server list |
+| `ASTRO_SERVER_PASSWORD` | empty | Join password. Empty means anyone with the address can join |
+| `ASTRO_PORT` | `8777` | Game port, UDP. Publish the *same* number on the host |
+| `ASTRO_PUBLIC_IP` | `auto` | Advertised address. `auto` detects your WAN IP over HTTPS. Must be routable — a private address makes the server quit |
+| `ASTRO_MAX_PLAYERS` | `8` | Player cap; 8 is the engine limit |
+| `ASTRO_SAVE_NAME` | server default | Which world to load: the part of the save file name left of the `$` |
+| `ASTRO_AUTOSAVE_INTERVAL` | `900` | Seconds between in-game autosaves |
+| `ASTRO_MAX_FPS` / `ASTRO_MAX_IDLE_FPS` | `30` / `3` | Tick rate with players connected / while empty |
+| `ASTRO_DENY_UNLISTED` | `false` | Allow-list-only mode; the list is managed in game |
+| `ASTRO_ENCRYPTION` | `true` | Leave on unless every client also disables it |
+| `PUID` / `PGID` | `1000` | uid/gid that owns the data and runs the server |
+| `TZ` | `UTC` | Container time zone |
+| `ASTRO_BACKUP_INTERVAL` | `30` | Minutes between save backups; `0` disables |
+| `ASTRO_BACKUP_KEEP` | `24` | Backups kept per save name |
+| `ASTRO_UPDATE_ON_START` | `true` | Run SteamCMD on every start, so a restart is an update |
+| `ASTRO_STOP_TIMEOUT` | `120` | Seconds to wait for the world to be written on shutdown |
+| `ASTRO_RCON_PASSWORD` | generated | Console password; generated once and kept in `AstroServerSettings.ini` |
+
+Unset variables are left alone rather than defaulted, so anything you edit by
+hand in the server's own `.ini` files survives a restart.
+
+Any variable can be read from a file by appending `_FILE`
+(`ASTRO_SERVER_PASSWORD_FILE=/run/secrets/astro_password`), which keeps secrets
+out of `docker inspect`.
+
 ## Design
 
 | Concern | Choice | Why |
