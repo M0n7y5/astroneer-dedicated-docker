@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "description": "Proton release pinned in the Dockerfile and compose file",
+      "customType": "regex",
+      "managerFilePatterns": ["/^Dockerfile$/", "/^docker-compose\\.yml$/"],
+      "matchStrings": [
+        "PROTON_VERSION[=:]\\s*(?<currentValue>GE-Proton[0-9]+-[0-9]+)"
+      ],
+      "depNameTemplate": "GloriousEggroll/proton-ge-custom",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "loose"
+    }
+  ]
+}

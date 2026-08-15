@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Ask an external checker whether this server is actually reachable and
+# registered, and explain the answer.
+#
+#   astro-check            check the address from AstroServerSettings.ini
+#   astro-check 1.2.3.4:8777
+#
+# Two independent facts come back, and they fail for different reasons:
+#   playfab  the server registered itself with the Astroneer backend, so its
+#            configuration (above all PublicIP) is accepted
+#   network  the checker could reach the game port from the internet, which
+#            depends on port forwarding rather than on the server
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=check
+astro_init_paths
+
+ENDPOINT="${ASTRO_CHECK_ENDPOINT:-https://astroservercheck.joejoetv.de/api/check}"
+
+target="${1:-}"
+if [[ -z "$target" ]]; then
+  ip="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" PublicIP)"
+  port="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" Port)"
+  [[ -n "$port" ]] || port="${ASTRO_PORT:-8777}"
+  [[ -n "$ip" ]] || astro_die "no PublicIP in $ASTRO_SETTINGS_INI; pass the address instead: astro-check <ip>:<port>"
+  target="${ip}:${port}"
+fi
+
+astro_log "checking ${target} via ${ENDPOINT}"
+json="$(curl -fsS --max-time "${ASTRO_CHECK_TIMEOUT:-20}" "${ENDPOINT}?url=${target}")" \
+  || astro_die "could not reach the checker at ${ENDPOINT} (no outbound HTTPS?)"
+
+# The response is small and flat; a dependency-free field grab beats shipping jq.
+field() {
+  printf '%s' "$json" | grep -o "\"$1\":[^,}]*" | head -1 | cut -d: -f2- | tr -d '"' | tr -d ' '
+}
+
+playfab="$(field playfab)"
+network="$(field network)"
+version="$(field version)"
+uptodate="$(field upToDate)"
+latest="$(field latestVersion)"
+players="$(field onlinePlayers)"
+maxplayers="$(field maxPlayers)"
+runtime="$(field runTime)"
+
+printf '\n  address              %s\n' "$target"
+printf '  registered (playfab) %s\n' "$playfab"
+printf '  reachable (network)  %s\n' "$network"
+printf '  version              %s (latest %s, up to date: %s)\n' "$version" "$latest" "$uptodate"
+printf '  players              %s / %s\n' "$players" "$maxplayers"
+printf '  uptime               %ss\n\n' "$runtime"
+
+rc=0
+if [[ "$playfab" != true ]]; then
+  astro_err "not registered with the Astroneer backend."
+  astro_err "  PublicIP must be your routable WAN address and the container must reach it."
+  astro_err "  The server also needs a minute or two after startup before it appears."
+  rc=1
+else
+  astro_log "registered with the backend, so the server configuration is accepted"
+fi
+
+if [[ "$network" != true ]]; then
+  astro_err "the game port is not reachable from the internet."
+  astro_err "  Forward UDP ${target##*:} to this host, and publish the same number on both"
+  astro_err "  sides of the container (ASTRO_PORT must equal the host port)."
+  rc=1
+else
+  astro_log "the game port is reachable from the internet"
+fi
+
+if [[ "$uptodate" == false && "$version" != unknown ]]; then
+  astro_warn "the server runs $version while $latest is current; restart the container to update"
+fi
+
+exit "$rc"

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Container health probe.
+#
+# The console is the only thing that proves the server is actually serving, so it
+# is preferred. Without a console we fall back to "the process exists", which is
+# weaker but still catches crashes.
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=health
+astro_init_paths
+
+astro_server_running || {
+  echo "server process is not running"
+  exit 1
+}
+
+if [[ -z "${ASTRO_RCON_PASSWORD:-}" ]]; then
+  ASTRO_RCON_PASSWORD="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" ConsolePassword)"
+fi
+if [[ -z "${ASTRO_RCON_PORT:-}" ]]; then
+  ASTRO_RCON_PORT="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" ConsolePort)"
+fi
+export ASTRO_RCON_PASSWORD ASTRO_RCON_PORT
+
+if ! astro_rcon_available; then
+  echo "server process is running (console disabled, no deeper probe available)"
+  exit 0
+fi
+
+ASTRO_RCON_TIMEOUT="${ASTRO_HEALTHCHECK_TIMEOUT:-5}"
+export ASTRO_RCON_TIMEOUT
+
+reply="$(astro_rcon DSServerStatistics 2>/dev/null || true)"
+if [[ "$reply" == *build* || "$reply" == *player* || "$reply" == *'{'* ]]; then
+  echo "console responded"
+  exit 0
+fi
+
+echo "console on port ${ASTRO_RCON_PORT} did not answer DSServerStatistics"
+exit 1

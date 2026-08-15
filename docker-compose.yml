@@ -1,0 +1,65 @@
+name: astroneer
+
+services:
+  astroneer:
+    image: ghcr.io/m0n7y5/astroneer-dedicated-docker:latest
+    # Build locally instead of pulling:
+    #   docker compose build
+    build:
+      context: .
+      args:
+        PROTON_VERSION: GE-Proton10-34
+    container_name: astroneer
+    restart: unless-stopped
+
+    # The world is only written on autosave or on a clean shutdown, and the
+    # entrypoint asks the server to save before it exits. Give it room; the
+    # default of 10s is not enough and produces exit code 137 plus lost progress.
+    stop_grace_period: 3m
+
+    env_file:
+      - .env
+
+    ports:
+      # Astroneer traffic is UDP only. The host port MUST equal the container
+      # port: the server advertises ASTRO_PORT to the backend, so a mismatch
+      # makes it unreachable.
+      - "${ASTRO_PORT:-8777}:${ASTRO_PORT:-8777}/udp"
+
+    volumes:
+      # Game install, Wine prefix, config and logs.
+      - astroneer-data:/data
+      # Save-game backups. Point this at a bind mount to keep them outside Docker.
+      - astroneer-backups:/backups
+
+    # The entrypoint starts as root only to align volume ownership and then drops
+    # to PUID:PGID with setpriv; the game never runs as root. These are the
+    # capabilities that step-down needs, nothing more.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+
+    # Uncomment and tune for the host. A dedicated server with 4 players sits
+    # around 2-3 GB.
+    # mem_limit: 8g
+    # cpus: 4
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  astroneer-data:
+  astroneer-backups:

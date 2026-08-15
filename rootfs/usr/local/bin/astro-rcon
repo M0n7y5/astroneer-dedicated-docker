@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Talk to the Astroneer server console.
+#
+#   astro-rcon DSListPlayers
+#   astro-rcon DSServerStatistics
+#   astro-rcon DSSaveGame
+#   astro-rcon 'DSSetPlayerCategoryForPlayerName "SomePlayer" Admin'
+#
+# Known commands: DSListPlayers, DSListGames, DSServerStatistics, DSSaveGame,
+# DSLoadGame, DSNewGame, DSKickPlayerGuid, DSSetPlayerCategoryForPlayerName,
+# DSSetDenyUnlisted, DSServerShutdown.
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=rcon
+astro_init_paths
+astro_load_secret_files
+
+[[ $# -gt 0 ]] || astro_die "usage: astro-rcon <command> [command...]"
+
+# The server keeps ConsolePort/ConsolePassword in AstroServerSettings.ini, so
+# that file is the fallback store and `docker compose exec astro-rcon ...` works
+# without repeating the environment.
+if [[ -z "${ASTRO_RCON_PASSWORD:-}" ]]; then
+  ASTRO_RCON_PASSWORD="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" ConsolePassword)"
+fi
+if [[ -z "${ASTRO_RCON_PORT:-}" ]]; then
+  ASTRO_RCON_PORT="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" ConsolePort)"
+  ASTRO_RCON_PORT="${ASTRO_RCON_PORT:-1234}"
+fi
+export ASTRO_RCON_PASSWORD ASTRO_RCON_PORT
+
+[[ -n "${ASTRO_RCON_PASSWORD}" ]] \
+  || astro_die "no console password found in $ASTRO_SETTINGS_INI; set ASTRO_RCON_PASSWORD or enable the console"
+
+reply="$(astro_rcon "$@")" || astro_die "cannot reach the console on ${ASTRO_RCON_HOST:-127.0.0.1}:${ASTRO_RCON_PORT} (is the server up?)"
+[[ -z "$reply" ]] || printf '%s\n' "$reply"

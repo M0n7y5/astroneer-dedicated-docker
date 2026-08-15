@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Save-game backups.
+#
+#   astro-backup create   ask the server to save, then copy save files out
+#   astro-backup prune    enforce ASTRO_BACKUP_KEEP
+#   astro-backup restore  import /backups/restore/*.savegame into the save dir
+#   astro-backup loop     periodic create+prune (used by the entrypoint)
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=backup
+astro_init_paths
+shopt -s nullglob
+
+# Copy the current save files out. Asking the server to flush first (via the
+# console) makes the copy consistent; without a console we copy what is on disk.
+create() {
+  local src dest count=0
+  mkdir -p "$ASTRO_BACKUP_DIR"
+
+  if astro_rcon_available && astro_server_running; then
+    if astro_rcon DSSaveGame >/dev/null; then
+      astro_log "asked the server to save before backing up"
+      sleep "${ASTRO_BACKUP_SAVE_WAIT:-5}"
+    else
+      astro_warn "console unreachable, backing up the files as they are on disk"
+    fi
+  fi
+
+  for src in "$ASTRO_SAVES_DIR"/*.savegame; do
+    dest="$ASTRO_BACKUP_DIR/$(basename "$src")"
+    # Save file names already carry the in-game timestamp, so an identical name
+    # means identical content.
+    [[ -f "$dest" ]] && continue
+    cp -p "$src" "$dest.part" && mv "$dest.part" "$dest"
+    count=$((count + 1))
+  done
+
+  if ((count > 0)); then
+    astro_log "backed up $count save file(s) to $ASTRO_BACKUP_DIR"
+  else
+    astro_log "no new save files to back up"
+  fi
+}
+
+# Keep the newest ASTRO_BACKUP_KEEP backups per save name (0 disables pruning).
+prune() {
+  local keep="${ASTRO_BACKUP_KEEP:-24}"
+  [[ "$keep" =~ ^[0-9]+$ ]] || astro_die "ASTRO_BACKUP_KEEP must be a number, got '$keep'"
+  ((keep > 0)) || return 0
+
+  local -A groups=()
+  local file base
+  for file in "$ASTRO_BACKUP_DIR"/*.savegame; do
+    base="$(basename "$file")"
+    base="${base%%\$*}"
+    groups["$base"]=1
+  done
+
+  local victim
+  for base in "${!groups[@]}"; do
+    # Names embed YYYY.MM.DD-HH.MM.SS, so a lexical sort is chronological.
+    while IFS= read -r victim; do
+      [[ -n "$victim" ]] || continue
+      astro_log "pruning old backup $(basename "$victim")"
+      rm -f "$victim"
+    done < <(printf '%s\n' "$ASTRO_BACKUP_DIR/$base"*.savegame | sort -r | tail -n "+$((keep + 1))")
+  done
+}
+
+# Anything dropped into /backups/restore is moved into the live save directory.
+restore() {
+  local file dest count=0
+  mkdir -p "$ASTRO_RESTORE_DIR" "$ASTRO_SAVES_DIR"
+  for file in "$ASTRO_RESTORE_DIR"/*.savegame; do
+    dest="$ASTRO_SAVES_DIR/$(basename "$file")"
+    if [[ -f "$dest" ]]; then
+      astro_warn "$(basename "$file") already exists in the save directory, skipping"
+      continue
+    fi
+    mv "$file" "$dest"
+    astro_log "restored $(basename "$dest")"
+    count=$((count + 1))
+  done
+  ((count == 0)) || astro_log "restored $count save file(s); set ASTRO_SAVE_NAME to the name left of '\$' to load one"
+}
+
+loop() {
+  local minutes="${ASTRO_BACKUP_INTERVAL:-30}"
+  [[ "$minutes" =~ ^[0-9]+$ ]] || astro_die "ASTRO_BACKUP_INTERVAL must be a number of minutes, got '$minutes'"
+  if ((minutes == 0)); then
+    astro_log "backups disabled (ASTRO_BACKUP_INTERVAL=0)"
+    return 0
+  fi
+  astro_log "backing up every ${minutes}m, keeping ${ASTRO_BACKUP_KEEP:-24} per save"
+  while sleep "$((minutes * 60))"; do
+    create || astro_warn "backup failed"
+    prune || astro_warn "prune failed"
+  done
+}
+
+case "${1:-create}" in
+  create) create ;;
+  prune) prune ;;
+  restore) restore ;;
+  loop)
+    loop
+    ;;
+  *) astro_die "usage: astro-backup {create|prune|restore|loop}" ;;
+esac

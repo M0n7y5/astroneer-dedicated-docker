@@ -1,0 +1,10 @@
+failure-threshold: warning
+ignored:
+  # Pinning apt package versions in a rolling Debian base makes the build fail
+  # whenever the distro publishes a security update, which is the opposite of
+  # what we want here. Third-party artefacts (Proton, SteamCMD) are pinned and
+  # checksum-verified instead.
+  - DL3008
+trustedRegistries:
+  - docker.io
+  - ghcr.io

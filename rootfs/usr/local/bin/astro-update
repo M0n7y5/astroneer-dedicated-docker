@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Install or update the Astroneer dedicated server through SteamCMD.
+#
+#   astro-update install        install/update, then verify the payload
+#   astro-update remote-buildid print the buildid Steam currently advertises
+#   astro-update local-buildid  print the installed buildid
+#   astro-update check          exit 0 when an update is available, 1 when current
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=steamcmd
+astro_init_paths
+
+# SteamCMD self-updates in place, so it cannot run from the read-only image
+# layer. It is seeded into the data volume instead, which doubles as the
+# Steam-like client tree Proton expects at STEAM_COMPAT_CLIENT_INSTALL_PATH.
+STEAMCMD="$ASTRO_STEAM_DIR/steamcmd.sh"
+MANIFEST="$ASTRO_SERVER_DIR/steamapps/appmanifest_${ASTRO_APP_ID}.acf"
+
+# SteamCMD fails with "Unable to determine CPU Frequency" when /proc/cpuinfo has
+# no MHz line, which happens on several container hosts.
+ensure_cpu_mhz() {
+  [[ -n "${CPU_MHZ:-}" ]] && return 0
+  grep -qi '^cpu MHz' /proc/cpuinfo 2>/dev/null && return 0
+  export CPU_MHZ=1500.000
+  astro_log "no cpu MHz in /proc/cpuinfo, exporting CPU_MHZ=$CPU_MHZ"
+}
+
+# Copy the pristine SteamCMD from the image whenever the data copy is missing or
+# older than the one baked into the image.
+bootstrap_steamcmd() {
+  mkdir -p "$ASTRO_STEAM_DIR" "$HOME"
+  if [[ -x "$STEAMCMD" && ! "$ASTRO_STEAMCMD_DIR/steamcmd.sh" -nt "$STEAMCMD" ]]; then
+    return 0
+  fi
+  astro_log "seeding SteamCMD into $ASTRO_STEAM_DIR"
+  # No -p: the files must belong to the runtime user so SteamCMD can update them.
+  cp -rT "$ASTRO_STEAMCMD_DIR" "$ASTRO_STEAM_DIR"
+  chmod -R u+w "$ASTRO_STEAM_DIR"
+  [[ -x "$STEAMCMD" ]] || astro_die "failed to seed SteamCMD into $ASTRO_STEAM_DIR"
+}
+
+run_steamcmd() {
+  ensure_cpu_mhz
+  bootstrap_steamcmd
+  "$STEAMCMD" "$@"
+}
+
+install_or_update() {
+  local script validate=''
+  if astro_is_true "${ASTRO_STEAM_VALIDATE:-auto}" || { [[ "${ASTRO_STEAM_VALIDATE:-auto}" == auto ]] && [[ ! -f "$MANIFEST" ]]; }; then
+    validate=' validate'
+    astro_log "validating game files (this is slower than a plain update)"
+  fi
+
+  script="$(mktemp)"
+  cat >"$script" <<EOF
+@ShutdownOnFailedCommand 1
+@NoPromptForPassword 1
+@sSteamCmdForcePlatformType windows
+@sSteamCmdForcePlatformBitness 64
+force_install_dir ${ASTRO_SERVER_DIR}
+login anonymous
+app_info_update 1
+app_update ${ASTRO_APP_ID}${validate}
+quit
+EOF
+
+  astro_log "running SteamCMD for app ${ASTRO_APP_ID}"
+  local attempt rc=0
+  for attempt in 1 2 3; do
+    rc=0
+    run_steamcmd +runscript "$script" || rc=$?
+    # SteamCMD exit codes are unreliable; the install tree is the real signal.
+    if [[ -x "$ASTRO_SERVER_EXE" || -f "$ASTRO_SERVER_EXE" ]]; then
+      rm -f "$script"
+      astro_log "server files ready (attempt $attempt, steamcmd rc=$rc)"
+      return 0
+    fi
+    astro_warn "SteamCMD attempt $attempt did not produce $ASTRO_SERVER_EXE (rc=$rc)"
+    sleep $((attempt * 5))
+  done
+  rm -f "$script"
+  astro_die "SteamCMD could not install app ${ASTRO_APP_ID}; see the output above"
+}
+
+local_buildid() {
+  [[ -f "$MANIFEST" ]] || return 1
+  awk '/"buildid"/ { gsub(/"/, "", $2); print $2; exit }' "$MANIFEST"
+}
+
+remote_buildid() {
+  local out
+  out="$(run_steamcmd +login anonymous +app_info_update 1 +app_info_print "$ASTRO_APP_ID" +quit 2>/dev/null)" || true
+  # Walk into "branches" -> "public" -> "buildid".
+  printf '%s\n' "$out" | awk '
+    /"branches"/      { in_branches = 1; next }
+    in_branches && /"public"/ { in_public = 1; next }
+    in_public && /"buildid"/  { gsub(/"/, "", $2); print $2; exit }
+  '
+}
+
+case "${1:-install}" in
+  install) install_or_update ;;
+  local-buildid) local_buildid ;;
+  remote-buildid) remote_buildid ;;
+  check)
+    have="$(local_buildid || true)"
+    want="$(remote_buildid || true)"
+    if [[ -z "$want" ]]; then
+      astro_warn "could not read the advertised buildid from Steam"
+      exit 1
+    fi
+    astro_log "installed buildid=${have:-none} advertised buildid=${want}"
+    [[ "$have" != "$want" ]]
+    ;;
+  *) astro_die "usage: astro-update {install|check|local-buildid|remote-buildid}" ;;
+esac

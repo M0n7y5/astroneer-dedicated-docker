@@ -1,0 +1,4 @@
+# The astro-* scripts source their library through a path built from
+# ASTRO_LIB_DIR, which shellcheck cannot follow statically.
+disable=SC1091
+enable=quote-safe-variables,require-variable-braces

@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Render AstroServerSettings.ini and Engine.ini from the environment.
+#
+# Precedence, lowest to highest:
+#   1. whatever the server already wrote to disk (never discarded)
+#   2. named ASTRO_* variables below
+#   3. ASTROSETTING_<Key> / ENGINESETTING_<Section>__<Key> passthrough
+#   4. /data/config/AstroServerSettings.ini and /data/config/Engine.ini overlays
+#
+# An unset variable leaves the on-disk value alone, so hand edits survive as long
+# as the corresponding variable is not set.
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=config
+astro_init_paths
+
+SETTINGS="$ASTRO_SETTINGS_SECTION"
+
+# ---------------------------------------------------------------------------
+# public IP resolution
+# ---------------------------------------------------------------------------
+
+# astro_is_public_ipv4 IP — reject anything a client on the internet cannot use.
+astro_is_public_ipv4() {
+  local ip="$1" o1 o2
+  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local -a o=("${BASH_REMATCH[@]:1:4}")
+  for o1 in "${o[@]}"; do ((o1 <= 255)) || return 1; done
+  o1="${o[0]}"
+  o2="${o[1]}"
+  ((o1 == 0 || o1 == 10 || o1 == 127 || o1 >= 224)) && return 1
+  ((o1 == 192 && o2 == 168)) && return 1
+  ((o1 == 169 && o2 == 254)) && return 1
+  ((o1 == 172 && o2 >= 16 && o2 <= 31)) && return 1
+  ((o1 == 100 && o2 >= 64 && o2 <= 127)) && return 1
+  return 0
+}
+
+resolve_public_ip() {
+  local ip provider
+
+  if [[ -n "${ASTRO_PUBLIC_IP:-}" && "${ASTRO_PUBLIC_IP,,}" != auto ]]; then
+    printf '%s' "$ASTRO_PUBLIC_IP"
+    return 0
+  fi
+
+  if [[ -n "${ASTRO_PUBLIC_DOMAIN:-}" ]]; then
+    ip="$(getent ahostsv4 "$ASTRO_PUBLIC_DOMAIN" 2>/dev/null | awk 'NR==1{print $1}')" || true
+    if [[ -n "$ip" ]]; then
+      astro_log "resolved $ASTRO_PUBLIC_DOMAIN to $ip"
+      printf '%s' "$ip"
+      return 0
+    fi
+    astro_warn "could not resolve ASTRO_PUBLIC_DOMAIN=$ASTRO_PUBLIC_DOMAIN, falling back to IP lookup"
+  fi
+
+  for provider in ${ASTRO_PUBLIC_IP_PROVIDERS:-https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip}; do
+    ip="$(curl -fsS --max-time 10 "$provider" 2>/dev/null | tr -d '[:space:]')" || continue
+    if astro_is_public_ipv4 "$ip"; then
+      astro_log "detected public address $ip via $provider"
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# patch assembly
+# ---------------------------------------------------------------------------
+
+PATCH="$(mktemp)"
+ENGINE_PATCH="$(mktemp)"
+trap 'rm -f "$PATCH" "$ENGINE_PATCH"' EXIT
+
+# emit SECTION KEY VALUE — records one assignment.
+emit() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+
+# emit_if SECTION KEY VALUE — skips unset/empty values so the disk wins.
+emit_if() { [[ -z "${3:-}" ]] || emit "$1" "$2" "$3"; }
+
+# emit_bool SECTION KEY VALUE — UE booleans are True/False.
+emit_bool() {
+  [[ -n "${3:-}" ]] || return 0
+  if astro_is_true "$3"; then emit "$1" "$2" True; else emit "$1" "$2" False; fi
+}
+
+build_settings_patch() {
+  local public_ip=''
+
+  if ! public_ip="$(resolve_public_ip)"; then
+    astro_die "unable to determine the public IPv4 address. Set ASTRO_PUBLIC_IP=<your.wan.ip> (or ASTRO_PUBLIC_DOMAIN)."
+  fi
+  # Verified against the retail server: given a loopback or RFC1918 address in
+  # PublicIP the server starts, decides it cannot advertise itself and exits with
+  # status 0 after about ten seconds. Silently restarting forever is worse than
+  # refusing, so this is fatal unless the operator insists.
+  if ! astro_is_public_ipv4 "$public_ip"; then
+    if astro_is_true "${ASTRO_ALLOW_PRIVATE_IP:-false}"; then
+      astro_warn "PublicIP=$public_ip is not a routable IPv4 address; the server will most likely exit on its own."
+    else
+      astro_die "PublicIP=$public_ip is not a routable IPv4 address. The Astroneer server quits instead of listening on one. Use your WAN address (ASTRO_PUBLIC_IP=auto detects it), or set ASTRO_ALLOW_PRIVATE_IP=true to try anyway."
+    fi
+  fi
+  emit "$SETTINGS" PublicIP "$public_ip"
+
+  emit_if "$SETTINGS" ServerName "${ASTRO_SERVER_NAME:-}"
+  emit_if "$SETTINGS" OwnerName "${ASTRO_OWNER_NAME:-}"
+  emit_if "$SETTINGS" ServerAdvertisedName "${ASTRO_ADVERTISED_NAME:-}"
+  emit_if "$SETTINGS" MaximumPlayerCount "${ASTRO_MAX_PLAYERS:-}"
+  emit_if "$SETTINGS" MaxServerFramerate "${ASTRO_MAX_FPS:-}"
+  emit_if "$SETTINGS" MaxServerIdleFramerate "${ASTRO_MAX_IDLE_FPS:-}"
+  emit_if "$SETTINGS" AutoSaveGameInterval "${ASTRO_AUTOSAVE_INTERVAL:-}"
+  emit_if "$SETTINGS" BackupSaveGamesInterval "${ASTRO_INGAME_BACKUP_INTERVAL:-}"
+  emit_if "$SETTINGS" ActiveSaveFileDescriptiveName "${ASTRO_SAVE_NAME:-}"
+  emit_if "$SETTINGS" PlayerActivityTimeout "${ASTRO_PLAYER_TIMEOUT:-}"
+  emit_if "$SETTINGS" HeartbeatInterval "${ASTRO_HEARTBEAT_INTERVAL:-}"
+  emit_if "$SETTINGS" Port "${ASTRO_PORT:-}"
+
+  emit_bool "$SETTINGS" bLoadAutoSave "${ASTRO_LOAD_AUTOSAVE:-}"
+  emit_bool "$SETTINGS" bDisableServerTravel "${ASTRO_DISABLE_SERVER_TRAVEL:-}"
+  emit_bool "$SETTINGS" bWaitForPlayersBeforeShutdown "${ASTRO_WAIT_FOR_PLAYERS:-}"
+  emit_bool "$SETTINGS" DenyUnlistedPlayers "${ASTRO_DENY_UNLISTED:-}"
+  emit_bool "$SETTINGS" VerbosePlayerProperties "${ASTRO_VERBOSE_PLAYERS:-}"
+  emit_bool "$SETTINGS" EnableAutoRestart "${ASTRO_ENABLE_AUTO_RESTART:-false}"
+
+  # ServerPassword is intentionally always written: clearing the variable must be
+  # able to remove a password.
+  emit "$SETTINGS" ServerPassword "${ASTRO_SERVER_PASSWORD:-}"
+
+  # OwnerGuid=0 makes the server claim ownership for the first player whose Steam
+  # name matches OwnerName, then persist the real GUID. Never overwrite a GUID
+  # the server has already resolved.
+  local owner_guid
+  owner_guid="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$SETTINGS" OwnerGuid)"
+  [[ -n "$owner_guid" && "$owner_guid" != 0 ]] || emit "$SETTINGS" OwnerGuid 0
+
+  if astro_is_true "${ASTRO_RCON_ENABLED:-true}"; then
+    emit "$SETTINGS" ConsolePort "${ASTRO_RCON_PORT}"
+    emit "$SETTINGS" ConsolePassword "${ASTRO_RCON_PASSWORD}"
+  fi
+
+  # ASTROSETTING_<Key>=<value> passthrough for keys without a named variable.
+  local entry key
+  while IFS= read -r entry; do
+    key="${entry%%=*}"
+    key="${key#ASTROSETTING_}"
+    [[ -n "$key" ]] || continue
+    emit "$SETTINGS" "$key" "${entry#*=}"
+  done < <(astro_env_prefixed ASTROSETTING_)
+}
+
+build_engine_patch() {
+  emit URL Port "${ASTRO_PORT}"
+  emit_if /Script/OnlineSubsystemUtils.IpNetDriver MaxClientRate "${ASTRO_MAX_CLIENT_RATE:-}"
+  emit_if /Script/OnlineSubsystemUtils.IpNetDriver MaxInternetClientRate "${ASTRO_MAX_INTERNET_CLIENT_RATE:-}"
+
+  # Encryption must match the client. Modern Proton handles it, so it stays on by
+  # default; turning it off requires every client to do the same.
+  if astro_is_true "${ASTRO_ENCRYPTION:-true}"; then
+    emit SystemSettings net.AllowEncryption True
+  else
+    astro_warn "encryption disabled: every client must also set net.AllowEncryption=False"
+    emit SystemSettings net.AllowEncryption False
+  fi
+  # ENGINESETTING_<Section>__<Key>=<value>, e.g.
+  # ENGINESETTING_SystemSettings__net.AllowEncryption=True
+  local entry name rest section key
+  while IFS= read -r entry; do
+    name="${entry%%=*}"
+    rest="${name#ENGINESETTING_}"
+    if [[ "$rest" != *__* ]]; then
+      astro_warn "ignoring $name: expected ENGINESETTING_<Section>__<Key>"
+      continue
+    fi
+    section="${rest%%__*}"
+    key="${rest#*__}"
+    [[ -n "$section" && -n "$key" ]] || continue
+    emit "$section" "$key" "${entry#*=}"
+  done < <(astro_env_prefixed ENGINESETTING_)
+}
+
+# apply_overlay TARGET_INI OVERLAY_INI — user-supplied INI fragments win over
+# everything computed above.
+apply_overlay() {
+  local target="$1" overlay="$2" section='' line key value
+  [[ -r "$overlay" ]] || return 0
+  astro_log "applying overlay $overlay"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      '' | ';'* | '#'*) continue ;;
+      '['*']'*)
+        section="${line#*[}"
+        section="${section%%]*}"
+        continue
+        ;;
+    esac
+    [[ "$line" == *=* ]] || continue
+    [[ -n "$section" ]] || {
+      astro_warn "overlay $overlay: '$line' appears before any [Section], ignored"
+      continue
+    }
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key//[[:space:]]/}"
+    emit "$section" "$key" "$value"
+  done <"$overlay" | astro_ini_apply "$target"
+}
+
+# ---------------------------------------------------------------------------
+main() {
+  mkdir -p "$ASTRO_INI_DIR" "$ASTRO_SAVES_DIR" "$ASTRO_OVERRIDE_DIR"
+
+  if ! astro_is_true "${ASTRO_MANAGE_CONFIG:-true}"; then
+    astro_log "ASTRO_MANAGE_CONFIG is false: leaving $ASTRO_INI_DIR untouched"
+    return 0
+  fi
+
+  build_settings_patch >"$PATCH"
+  build_engine_patch >"$ENGINE_PATCH"
+
+  astro_ini_apply "$ASTRO_SETTINGS_INI" <"$PATCH"
+  astro_ini_apply "$ASTRO_ENGINE_INI" <"$ENGINE_PATCH"
+
+  apply_overlay "$ASTRO_SETTINGS_INI" "$ASTRO_OVERRIDE_DIR/AstroServerSettings.ini"
+  apply_overlay "$ASTRO_ENGINE_INI" "$ASTRO_OVERRIDE_DIR/Engine.ini"
+
+  astro_log "wrote $ASTRO_SETTINGS_INI and $ASTRO_ENGINE_INI"
+  astro_log "server address: $(astro_ini_get "$ASTRO_SETTINGS_INI" "$SETTINGS" PublicIP):${ASTRO_PORT}"
+}
+
+main "$@"

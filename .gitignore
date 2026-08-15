@@ -1,0 +1,18 @@
+# Agent long-term memory store (not part of the project)
+banks/
+
+# Local runtime state
+data/
+backups/
+*.log
+
+# Local compose overrides & secrets
+.env
+docker-compose.override.yml
+docker-compose.*.local.yml
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

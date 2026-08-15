@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# PID 1 for the container (under tini).
+#
+# Runs twice: once as root to line up ownership and drop privileges, then as the
+# unprivileged user to install, configure and supervise the server. If the
+# container is started with a non-root user the first phase is skipped entirely.
+set -Eeuo pipefail
+# shellcheck source=../lib/astroneer/lib.sh
+source "${ASTRO_LIB_DIR:-/usr/local/lib/astroneer}/lib.sh"
+
+# shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+ASTRO_LOG_TAG=astroneer
+
+SERVER_PID=''
+TAIL_PID=''
+BACKUP_PID=''
+UPDATE_PID=''
+STOPPING=0
+
+# ---------------------------------------------------------------------------
+# defaults
+# ---------------------------------------------------------------------------
+
+apply_defaults() {
+  astro_init_paths
+
+  astro_default ASTRO_PORT 8777
+  astro_default ASTRO_SERVER_NAME "Astroneer Dedicated Server"
+  astro_default ASTRO_RCON_ENABLED true
+  astro_default ASTRO_RCON_PORT 1234
+  astro_default ASTRO_RCON_HOST 127.0.0.1
+  astro_default ASTRO_UPDATE_ON_START true
+  astro_default ASTRO_STEAM_VALIDATE auto
+  astro_default ASTRO_UPDATE_CHECK_INTERVAL 0
+  astro_default ASTRO_BACKUP_INTERVAL 30
+  astro_default ASTRO_BACKUP_KEEP 24
+  astro_default ASTRO_STOP_TIMEOUT 120
+  astro_default ASTRO_LOG_TAIL false
+  astro_default ASTRO_MANAGE_CONFIG true
+  astro_default ASTRO_ENCRYPTION true
+
+  if astro_is_true "${ASTRO_PROTON_LOG:-false}"; then
+    export PROTON_LOG=1
+    astro_log "Proton logging enabled, logs land in $PROTON_LOG_DIR"
+  fi
+}
+# ---------------------------------------------------------------------------
+# phase 1: root
+# ---------------------------------------------------------------------------
+
+managed_dirs() {
+  printf '%s\n' \
+    "$ASTRO_DATA_DIR" \
+    "$ASTRO_BACKUP_DIR" \
+    "$ASTRO_SERVER_DIR" \
+    "$ASTRO_STEAM_DIR" \
+    "$ASTRO_LOG_DIR" \
+    "$ASTRO_STATE_DIR" \
+    "$ASTRO_OVERRIDE_DIR" \
+    "$ASTRO_RESTORE_DIR" \
+    "$HOME" \
+    "$STEAM_COMPAT_DATA_PATH"
+}
+
+root_phase() {
+  local puid pgid current_uid current_gid dir owner
+
+  puid="${PUID:-${ASTRO_UID:-$(id -u astroneer)}}"
+  pgid="${PGID:-${ASTRO_GID:-$(id -g astroneer)}}"
+  [[ "$puid" =~ ^[0-9]+$ ]] || astro_die "PUID must be numeric, got '$puid'"
+  [[ "$pgid" =~ ^[0-9]+$ ]] || astro_die "PGID must be numeric, got '$pgid'"
+  ((puid != 0)) || astro_die "refusing to run the server as uid 0; set PUID to an unprivileged uid"
+
+  current_uid="$(id -u astroneer)"
+  current_gid="$(id -g astroneer)"
+  if [[ "$pgid" != "$current_gid" ]]; then
+    astro_log "remapping group astroneer: $current_gid -> $pgid"
+    groupmod -o -g "$pgid" astroneer
+  fi
+  if [[ "$puid" != "$current_uid" ]]; then
+    astro_log "remapping user astroneer: $current_uid -> $puid"
+    usermod -o -u "$puid" astroneer
+  fi
+
+  # Wine and dbus both look for /etc/machine-id and complain when it is absent.
+  # It has to be unique per container, so it is minted here rather than baked
+  # into the image.
+  if [[ ! -s /etc/machine-id ]]; then
+    od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >/etc/machine-id
+    chmod 0444 /etc/machine-id
+  fi
+
+  while IFS= read -r dir; do
+    mkdir -p "$dir"
+  done < <(managed_dirs)
+
+  owner="$(stat -c '%u:%g' "$ASTRO_DATA_DIR")"
+  case "${ASTRO_CHOWN:-auto}" in
+    never | false)
+      astro_log "skipping ownership fixups (ASTRO_CHOWN=${ASTRO_CHOWN})"
+      ;;
+    always | force | true)
+      astro_log "chowning $ASTRO_DATA_DIR and $ASTRO_BACKUP_DIR to $puid:$pgid"
+      chown -R "$puid:$pgid" "$ASTRO_DATA_DIR" "$ASTRO_BACKUP_DIR"
+      ;;
+    *)
+      if [[ "$owner" != "$puid:$pgid" ]]; then
+        astro_log "$ASTRO_DATA_DIR is owned by $owner, recursively chowning to $puid:$pgid (one-off, may take a while)"
+        chown -R "$puid:$pgid" "$ASTRO_DATA_DIR" "$ASTRO_BACKUP_DIR"
+      else
+        # Directories created above are root-owned; fix just those.
+        while IFS= read -r dir; do
+          chown "$puid:$pgid" "$dir"
+        done < <(managed_dirs)
+      fi
+      ;;
+  esac
+
+  # Hardening flags are best-effort: a container may already have dropped the
+  # capabilities setpriv needs to manipulate them.
+  local -a step_down=(setpriv --reuid "$puid" --regid "$pgid" --init-groups)
+  if setpriv --inh-caps=-all --no-new-privs true >/dev/null 2>&1; then
+    step_down+=(--inh-caps=-all --no-new-privs)
+  else
+    astro_warn "setpriv cannot clear inheritable capabilities here; continuing without it"
+  fi
+
+  astro_log "dropping privileges to $puid:$pgid"
+  exec "${step_down[@]}" -- "$0" "$@"
+}
+
+# Re-exec through tini once, but only after the privilege drop.
+#
+# tini is needed as PID 1 to reap the processes Wine orphans. It must not run as
+# root: with `cap_drop: ALL` a root PID 1 has no CAP_KILL, so forwarding SIGTERM
+# to an unprivileged child fails with EPERM and `docker stop` degrades into
+# SIGKILL — no save, no clean exit. Running tini with the same uid as the server
+# keeps signalling legal without granting another capability.
+ensure_init() {
+  [[ $$ -eq 1 ]] || return 0
+  [[ -x /usr/bin/tini ]] || {
+    astro_warn "tini is missing; running without a dedicated process reaper"
+    return 0
+  }
+  exec /usr/bin/tini -- "$0" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# phase 2: unprivileged
+# ---------------------------------------------------------------------------
+
+validate_env() {
+  [[ "$ASTRO_PORT" =~ ^[0-9]+$ ]] && ((ASTRO_PORT > 0 && ASTRO_PORT < 65536)) \
+    || astro_die "ASTRO_PORT must be a valid port number, got '$ASTRO_PORT'"
+  [[ -n "${ASTRO_OWNER_NAME:-}" ]] \
+    || astro_die "ASTRO_OWNER_NAME is required: set it to the Steam display name that should own the server."
+  [[ -n "${ASTRO_SERVER_PASSWORD:-}" ]] \
+    || astro_warn "ASTRO_SERVER_PASSWORD is empty: anyone who knows the address can join."
+}
+
+# The console password lives in AstroServerSettings.ini, so that file is also the
+# store: reuse what is there, otherwise mint one.
+ensure_rcon_password() {
+  astro_is_true "$ASTRO_RCON_ENABLED" || return 0
+  [[ -z "${ASTRO_RCON_PASSWORD:-}" ]] || return 0
+
+  ASTRO_RCON_PASSWORD="$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" ConsolePassword)"
+  if [[ -z "$ASTRO_RCON_PASSWORD" ]]; then
+    ASTRO_RCON_PASSWORD="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+    astro_log "generated a console password (stored in AstroServerSettings.ini)"
+  fi
+  export ASTRO_RCON_PASSWORD
+}
+
+# Astroneer's retail dedicated server has logging compiled out: neither the
+# shipping binary nor the AstroServer.exe wrapper with -log writes anything to
+# Astro/Saved/Logs or to stdout. This is therefore opt-in and only useful if a
+# future build starts logging. Server state comes from the console instead
+# (astro-rcon DSServerStatistics).
+start_log_tail() {
+  astro_is_true "$ASTRO_LOG_TAIL" || return 0
+  (
+    # shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+    ASTRO_LOG_TAG=logtail
+    local waited=0
+    shopt -s nullglob
+    while :; do
+      local logs=("$ASTRO_GAME_LOG_DIR"/*.log)
+      if ((${#logs[@]} > 0)); then
+        astro_log "streaming ${#logs[@]} log file(s) from $ASTRO_GAME_LOG_DIR"
+        exec tail -n 0 -F "${logs[@]}" 2>/dev/null
+      fi
+      sleep 10
+      waited=$((waited + 10))
+      if ((waited >= 120)); then
+        astro_log "no log files in $ASTRO_GAME_LOG_DIR; this build does not write any, stopping the tail"
+        return 0
+      fi
+    done
+  ) &
+  TAIL_PID=$!
+}
+
+start_backup_loop() {
+  [[ "$ASTRO_BACKUP_INTERVAL" != 0 ]] || return 0
+  astro-backup loop &
+  BACKUP_PID=$!
+}
+
+# Watch for a newer build on Steam and ask for a restart when one appears; the
+# container's restart policy brings it back and the update happens on boot.
+start_update_watcher() {
+  local interval="$ASTRO_UPDATE_CHECK_INTERVAL"
+  [[ "$interval" =~ ^[0-9]+$ ]] || astro_die "ASTRO_UPDATE_CHECK_INTERVAL must be seconds, got '$interval'"
+  ((interval > 0)) || return 0
+  astro_log "checking for game updates every ${interval}s"
+  (
+    # shellcheck disable=SC2034 # read by the logging helpers in lib.sh
+    ASTRO_LOG_TAG=update-watch
+    while sleep "$interval"; do
+      if astro-update check >/dev/null 2>&1; then
+        astro_log "a newer build is available, requesting a graceful restart"
+        kill -TERM "$$" 2>/dev/null || true
+        return 0
+      fi
+    done
+  ) &
+  UPDATE_PID=$!
+}
+
+stop_helpers() {
+  local pid
+  for pid in "$BACKUP_PID" "$UPDATE_PID" "$TAIL_PID"; do
+    [[ -n "$pid" ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
+# Saves are only written on request or on a clean shutdown, so a container stop
+# must go through the console before anything gets signalled.
+graceful_stop() {
+  ((STOPPING == 0)) || return 0
+  STOPPING=1
+  astro_log "shutdown requested"
+  stop_helpers
+
+  if astro_server_running; then
+    if astro_rcon_available; then
+      if astro_rcon DSSaveGame >/dev/null 2>&1; then
+        astro_log "saving the world"
+        sleep "${ASTRO_STOP_SAVE_WAIT:-5}"
+      else
+        astro_warn "console unreachable; the world may lose progress since the last autosave"
+      fi
+      astro_rcon DSServerShutdown >/dev/null 2>&1 || true
+    fi
+
+    local waited=0
+    while astro_server_running && ((waited < ASTRO_STOP_TIMEOUT)); do
+      sleep 1
+      waited=$((waited + 1))
+    done
+
+    if astro_server_running; then
+      astro_warn "server still running after ${ASTRO_STOP_TIMEOUT}s, terminating it"
+      local pid
+      while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < <(astro_server_pids)
+      waited=0
+      while astro_server_running && ((waited < 20)); do
+        sleep 1
+        waited=$((waited + 1))
+      done
+      while IFS= read -r pid; do kill -KILL "$pid" 2>/dev/null || true; done < <(astro_server_pids)
+    else
+      astro_log "server exited cleanly"
+    fi
+  fi
+
+  [[ -z "$SERVER_PID" ]] || kill -TERM "$SERVER_PID" 2>/dev/null || true
+
+  if [[ "${ASTRO_BACKUP_ON_STOP:-true}" == true ]] && [[ "$ASTRO_BACKUP_INTERVAL" != 0 ]]; then
+    astro-backup create || astro_warn "final backup failed"
+  fi
+
+  astro_log "stopped"
+  exit 0
+}
+
+server_phase() {
+  validate_env
+  mkdir -p "$ASTRO_LOG_DIR" "$ASTRO_STATE_DIR" "$ASTRO_SAVES_DIR" "$ASTRO_RESTORE_DIR" \
+    "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH"
+
+  if astro_is_true "$ASTRO_UPDATE_ON_START" || [[ ! -f "$ASTRO_SERVER_EXE" ]]; then
+    astro-update install
+  else
+    astro_log "skipping the update check (ASTRO_UPDATE_ON_START=$ASTRO_UPDATE_ON_START)"
+    [[ -f "$ASTRO_SERVER_EXE" ]] || astro_die "$ASTRO_SERVER_EXE is missing"
+  fi
+
+  astro-backup restore
+  ensure_rcon_password
+  astro-config
+
+  trap graceful_stop TERM INT QUIT
+
+  start_log_tail
+  start_backup_loop
+  start_update_watcher
+
+  local -a cmd=("$ASTRO_PROTON_DIR/proton" run "$ASTRO_SERVER_EXE")
+  if [[ -n "${ASTRO_SERVER_ARGS:-}" ]]; then
+    # shellcheck disable=SC2206 # deliberate word splitting of an operator-provided argument string
+    cmd+=(${ASTRO_SERVER_ARGS})
+  fi
+
+  astro_log "proton: ${ASTRO_PROTON_FLAVOUR:-?}/${ASTRO_PROTON_VERSION:-?}, prefix $STEAM_COMPAT_DATA_PATH/pfx"
+  astro_log "starting: ${cmd[*]}"
+  cd "$ASTRO_SERVER_DIR"
+  "${cmd[@]}" &
+  SERVER_PID=$!
+
+  local started_at rc=0
+  started_at="$(date +%s)"
+  wait "$SERVER_PID" || rc=$?
+  SERVER_PID=''
+
+  if ((STOPPING == 1)); then
+    wait
+    exit 0
+  fi
+
+  stop_helpers
+
+  # The server quits on its own — with status 0 — when it decides it cannot
+  # advertise itself, most often because PublicIP is not routable. Reporting that
+  # as success makes a restart policy loop in silence, so a suspiciously short
+  # run is turned into a real failure with an explanation.
+  local ran=$(($(date +%s) - started_at))
+  if ((rc == 0 && ran < ${ASTRO_MIN_RUNTIME:-60})); then
+    astro_err "the server exited on its own after ${ran}s with status 0."
+    astro_err "That normally means it refused the configuration rather than crashed. Check, in order:"
+    astro_err "  1. PublicIP=$(astro_ini_get "$ASTRO_SETTINGS_INI" "$ASTRO_SETTINGS_SECTION" PublicIP) must be your routable WAN address."
+    astro_err "  2. ASTRO_PORT=${ASTRO_PORT} must be published on the host under the same number."
+    astro_err "  3. Proton 11 builds stall or fail with this game; use a GE-Proton 10.x build."
+    exit 1
+  fi
+
+  astro_warn "the server process exited after ${ran}s with status $rc"
+  exit "$rc"
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  astro_load_secret_files
+  apply_defaults
+  umask "${UMASK:-0002}"
+
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if astro_is_true "${ASTRO_ALLOW_ROOT:-false}"; then
+      astro_warn "ASTRO_ALLOW_ROOT is set: the server will run as root"
+    else
+      root_phase "$@"
+    fi
+  fi
+
+  export USER="${USER:-astroneer}"
+  ensure_init "$@"
+  astro_log "running as uid=$(id -u) gid=$(id -g), pid=$$, data=$ASTRO_DATA_DIR"
+
+  # `docker compose run <service> <cmd>` runs helper commands as the same user.
+  if [[ $# -gt 0 ]]; then
+    exec "$@"
+  fi
+
+  server_phase
+}
+
+main "$@"
