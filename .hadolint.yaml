@@ -5,6 +5,10 @@ ignored:
   # what we want here. Third-party artefacts (Proton, SteamCMD) are pinned and
   # checksum-verified instead.
   - DL3008
+  # `FROM ${BASE_IMAGE}` — hadolint cannot see that the ARG default carries a
+  # tag (debian:trixie-slim). Keeping the base overridable is worth more than
+  # satisfying a check that cannot resolve build args.
+  - DL3006
 trustedRegistries:
   - docker.io
   - ghcr.io
